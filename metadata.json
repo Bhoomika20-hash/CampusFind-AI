@@ -1,0 +1,6 @@
+{
+  "name": "CampusFind – Smart Item Recovery System",
+  "description": "Centralized campus lost and found platform with smart matching, item fingerprints and QR passports, privacy shield masking, voice reporting, bilingual Tamil and English support, recovery analytics, and two-sided handover verification.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
