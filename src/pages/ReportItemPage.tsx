@@ -69,10 +69,13 @@ export const ReportItemPage: React.FC<ReportItemPageProps> = ({
     setReportedViaVoice(true);
   };
 
-  const runDuplicateCheck = async () => {
-    setError('');
-    try {
-      const res = await apiFetch<{ duplicates: DuplicateCandidate[] }>('/api/items/check-duplicates', {
+ const runDuplicateCheck = async () => {
+  setError('Checking duplicates...');
+
+  try {
+    const res = await apiFetch<{ duplicates: DuplicateCandidate[] }>(
+      '/api/items/check-duplicates',
+      {
         method: 'POST',
         body: JSON.stringify({
           reportType,
@@ -84,14 +87,17 @@ export const ReportItemPage: React.FC<ReportItemPageProps> = ({
           eventDate,
           description,
         }),
-      });
-      setDuplicates(res.duplicates || []);
-      setDuplicateChecked(true);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Duplicate check failed.');
-    }
-  };
+      }
+    );
 
+    setDuplicates(res.duplicates || []);
+    setDuplicateChecked(true);
+    setError(`Check completed! Found ${res.duplicates?.length || 0} matches.`);
+  } catch (err) {
+    setError(err instanceof Error ? err.message : 'Duplicate check failed.');
+  }
+};
+  
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
