@@ -1254,27 +1254,68 @@ app.post('/api/claims/:id/handover/confirm', requireAuth, async (req: AuthReques
       return;
     }
 
-    const now = new Date();
-    const confirmAsOwner = side === 'owner' || (isClaimant && !isStaff && !isFinder);
-    const nextOwnerConfirmed = hc.ownerConfirmed || confirmAsOwner;
-    const nextStaffOrFinderConfirmed = hc.staffOrFinderConfirmed || (!confirmAsOwner && (isStaff || isFinder));
+   
+const now = new Date();
 
-    const bothConfirmed = nextOwnerConfirmed && nextStaffOrFinderConfirmed;
+if (side !== 'owner' && side !== 'staff_or_finder') {
+  res.status(400).json({ error: 'Invalid handover confirmation side.' });
+  return;
+}
 
-    const [updatedHc] = await db
-      .update(handoverConfirmations)
-      .set({
-        ownerConfirmed: nextOwnerConfirmed,
-        ownerConfirmedAt: confirmAsOwner && !hc.ownerConfirmed ? now : hc.ownerConfirmedAt,
-        staffOrFinderConfirmed: nextStaffOrFinderConfirmed,
-        staffOrFinderUserId: !confirmAsOwner ? req.dbUser!.id : hc.staffOrFinderUserId,
-        staffOrFinderConfirmedAt:
-          !confirmAsOwner && !hc.staffOrFinderConfirmed ? now : hc.staffOrFinderConfirmedAt,
-        codeValidatedAt: hc.codeValidatedAt ?? now,
-        completedAt: bothConfirmed ? now : null,
-      })
-      .where(eq(handoverConfirmations.id, hc.id))
-      .returning();
+const confirmAsOwner = side === 'owner';
+const confirmAsStaffOrFinder = side === 'staff_or_finder';
+
+if (confirmAsOwner && !isClaimant) {
+  res.status(403).json({ error: 'Only the claimant can confirm as owner.' });
+  return;
+}
+
+if (confirmAsStaffOrFinder && !isStaff && !isFinder) {
+  res.status(403).json({ error: 'Only staff or the finder can confirm this side.' });
+  return;
+}
+
+// Prevent the same account from confirming both sides.
+if (
+  confirmAsOwner &&
+  hc.staffOrFinderConfirmed &&
+  hc.staffOrFinderUserId === req.dbUser!.id
+) {
+  res.status(403).json({ error: 'The same user cannot confirm both sides.' });
+  return;
+}
+
+if (confirmAsStaffOrFinder && req.dbUser!.id === claim.claimantId) {
+  res.status(403).json({ error: 'The claimant cannot confirm both sides.' });
+  return;
+}
+
+const nextOwnerConfirmed = hc.ownerConfirmed || confirmAsOwner;
+const nextStaffOrFinderConfirmed =
+  hc.staffOrFinderConfirmed || confirmAsStaffOrFinder;
+
+const bothConfirmed = nextOwnerConfirmed && nextStaffOrFinderConfirmed;
+
+const [updatedHc] = await db
+  .update(handoverConfirmations)
+  .set({
+    ownerConfirmed: nextOwnerConfirmed,
+    ownerConfirmedAt:
+      confirmAsOwner && !hc.ownerConfirmed ? now : hc.ownerConfirmedAt,
+    staffOrFinderConfirmed: nextStaffOrFinderConfirmed,
+    staffOrFinderUserId: confirmAsStaffOrFinder
+      ? req.dbUser!.id
+      : hc.staffOrFinderUserId,
+    staffOrFinderConfirmedAt:
+      confirmAsStaffOrFinder && !hc.staffOrFinderConfirmed
+        ? now
+        : hc.staffOrFinderConfirmedAt,
+    codeValidatedAt: hc.codeValidatedAt ?? now,
+    completedAt: bothConfirmed ? now : null,
+  })
+  .where(eq(handoverConfirmations.id, hc.id))
+  .returning();
+
 
     if (bothConfirmed) {
       await db
