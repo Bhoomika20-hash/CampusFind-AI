@@ -1,13 +1,14 @@
 
 
+
 import os
 import psycopg2
-from flask import Flask, jsonify
+from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
-# Required PostgreSQL tables - Python List
 required_tables = ["users", "items", "claims"]
+
 
 # Function to connect to PostgreSQL
 def get_db_connection():
@@ -19,9 +20,74 @@ def get_db_connection():
     return psycopg2.connect(database_url)
 
 
+# Function to insert an item
+def add_item(data):
+    connection = get_db_connection()
+
+    try:
+        cursor = connection.cursor()
+
+        # Find registered user
+        cursor.execute(
+            "SELECT id FROM users WHERE uid = %s",
+            (data["uid"],)
+        )
+
+        user = cursor.fetchone()
+
+        if not user:
+            return None
+
+        reporter_id = user[0]
+
+        cursor.execute("""
+            INSERT INTO items (
+                reporter_id,
+                report_type,
+                title,
+                category,
+                color,
+                brand,
+                location,
+                event_date,
+                description,
+                identifying_features,
+                language
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+        """, (
+            reporter_id,
+            data["report_type"],
+            data["title"],
+            data["category"],
+            data["color"],
+            data.get("brand", ""),
+            data["location"],
+            data["event_date"],
+            data["description"],
+            data.get("identifying_features", ""),
+            data.get("language", "en")
+        ))
+
+        item_id = cursor.fetchone()[0]
+        connection.commit()
+
+        return item_id
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
 @app.route("/")
 def home():
-    return jsonify({"message": "CampusFind Python API is running"})
+    return jsonify({
+        "message": "CampusFind Python API is running"
+    })
 
 
 @app.route("/db-check")
@@ -47,29 +113,59 @@ def check_database():
 
         cursor.close()
 
-        if missing_tables:
-            return jsonify({
-                "status": "incomplete",
-                "existing_tables": existing_tables,
-                "missing_tables": missing_tables
-            }), 200
-
         return jsonify({
-            "status": "success",
-            "message": "PostgreSQL connected successfully",
-            "tables": existing_tables
-        }), 200
+            "status": "success" if not missing_tables else "incomplete",
+            "tables": existing_tables,
+            "missing_tables": missing_tables
+        })
 
-    except Exception as error:
-        print("Database error:", error)
-        return jsonify({
-            "status": "error",
-            "message": "Database connection failed"
-        }), 500
+    except Exception:
+        return jsonify({"status": "error"}), 500
 
     finally:
         if connection:
             connection.close()
+
+
+# Create item API
+@app.route("/items", methods=["POST"])
+def create_item():
+    data = request.get_json(silent=True) or {}
+
+    required_fields = [
+        "uid", "report_type", "title", "category",
+        "color", "location", "event_date", "description"
+    ]
+
+    # Conditional statement
+    if any(not data.get(field) for field in required_fields):
+        return jsonify({
+            "message": "Please provide all required details"
+        }), 400
+
+    if data["report_type"] not in ["lost", "found"]:
+        return jsonify({
+            "message": "Report type must be lost or found"
+        }), 400
+
+    try:
+        item_id = add_item(data)
+
+        if item_id is None:
+            return jsonify({
+                "message": "Registered user not found"
+            }), 404
+
+        return jsonify({
+            "message": "Item saved successfully",
+            "item_id": item_id
+        }), 201
+
+    except Exception as error:
+        print("Item insertion error:", error)
+        return jsonify({
+            "message": "Unable to save item"
+        }), 500
 
 
 if __name__ == "__main__":
