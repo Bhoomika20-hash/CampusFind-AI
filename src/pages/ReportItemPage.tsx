@@ -402,7 +402,10 @@ export const ReportItemPage: React.FC<ReportItemPageProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
           <button
             type="button"
-            onClick={runDuplicateCheck}
+            onClick={() => {
+              alert('Button clicked!');
+              runDuplicateCheck();
+         }}
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg text-xs font-semibold border border-[#D8DCF0] bg-white text-[#172033] hover:border-[#6C5CE7] cursor-pointer"
           >
             <CheckCircle2 className="w-4 h-4 text-[#4F8CFF]" />
