@@ -143,10 +143,12 @@ export function computeWeightedMatch(
   };
 }
 
+
 export async function runSmartMatchingForItem(newItem: ItemRow): Promise<number> {
   if (newItem.status === 'Recovered' || newItem.status === 'Archived') return 0;
 
   const oppositeType = newItem.reportType === 'lost' ? 'found' : 'lost';
+
   const candidates = await db
     .select()
     .from(items)
@@ -161,72 +163,137 @@ export async function runSmartMatchingForItem(newItem: ItemRow): Promise<number>
 
   if (candidates.length === 0) return 0;
 
-  const newFpRows = await db
-    .select()
-    .from(itemFingerprints)
-    .where(eq(itemFingerprints.itemId, newItem.id))
-    .limit(1);
-  const newFp = newFpRows[0] ?? null;
+  let matches: Array<{
+    item_id: number;
+    similarity_score: number;
+    matched_attributes: string[];
+  }> = [];
+
+  // Call Python AI API
+  try {
+    const pythonApiUrl = process.env.PYTHON_API_URL;
+    const pythonApiSecret = process.env.PYTHON_API_SECRET;
+
+    if (!pythonApiUrl || !pythonApiSecret) {
+      throw new Error('Python API environment variables are missing');
+    }
+
+    const response = await fetch(
+      `${pythonApiUrl.replace(/\/$/, '')}/ai/match`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Secret': pythonApiSecret,
+        },
+        body: JSON.stringify({
+          item_id: newItem.id,
+        }),
+      },
+    );
+
+    if (!response.ok) {
+      throw new Error(`Python API returned ${response.status}`);
+    }
+
+    const result = await response.json();
+
+    if (result.status !== 'success' || !Array.isArray(result.matches)) {
+      throw new Error('Invalid Python AI response');
+    }
+
+    matches = result.matches;
+    console.log(`Python AI matching successful for item ${newItem.id}`);
+
+  } catch (error) {
+    console.error('Python AI matching failed. Using Node.js fallback:', error);
+
+    // Fallback to existing Node.js matching engine
+    const newFpRows = await db
+      .select()
+      .from(itemFingerprints)
+      .where(eq(itemFingerprints.itemId, newItem.id))
+      .limit(1);
+
+    const newFp = newFpRows[0] ?? null;
+
+    for (const candidate of candidates) {
+      const candFpRows = await db
+        .select()
+        .from(itemFingerprints)
+        .where(eq(itemFingerprints.itemId, candidate.id))
+        .limit(1);
+
+      const candFp = candFpRows[0] ?? null;
+
+      const lostItem = newItem.reportType === 'lost' ? newItem : candidate;
+      const foundItem = newItem.reportType === 'found' ? newItem : candidate;
+      const lostFp = newItem.reportType === 'lost' ? newFp : candFp;
+      const foundFp = newItem.reportType === 'found' ? newFp : candFp;
+
+      const result = computeWeightedMatch(lostItem, foundItem, lostFp, foundFp);
+
+      if (result.confidenceScore >= 45) {
+        matches.push({
+          item_id: candidate.id,
+          similarity_score: result.confidenceScore,
+          matched_attributes: result.matchReasons,
+        });
+      }
+    }
+  }
 
   let matchesCreated = 0;
 
-  for (const candidate of candidates) {
-    const candFpRows = await db
-      .select()
-      .from(itemFingerprints)
-      .where(eq(itemFingerprints.itemId, candidate.id))
-      .limit(1);
-    const candFp = candFpRows[0] ?? null;
+  for (const match of matches) {
+    const candidate = candidates.find((item) => item.id === match.item_id);
+
+    if (!candidate || match.similarity_score < 45) continue;
 
     const lostItem = newItem.reportType === 'lost' ? newItem : candidate;
     const foundItem = newItem.reportType === 'found' ? newItem : candidate;
-    const lostFp = newItem.reportType === 'lost' ? newFp : candFp;
-    const foundFp = newItem.reportType === 'found' ? newFp : candFp;
 
-    const result = computeWeightedMatch(lostItem, foundItem, lostFp, foundFp);
-    if (result.confidenceScore >= 45) {
-      await db
-        .insert(itemMatches)
-        .values({
-          lostItemId: lostItem.id,
-          foundItemId: foundItem.id,
-          confidenceScore: result.confidenceScore,
-          matchReasons: result.matchReasons,
-          status: 'active',
-        })
-        .onConflictDoUpdate({
-          target: [itemMatches.lostItemId, itemMatches.foundItemId],
-          set: {
-            confidenceScore: result.confidenceScore,
-            matchReasons: result.matchReasons,
-            updatedAt: new Date(),
-          },
-        });
+    await db
+      .insert(itemMatches)
+      .values({
+        lostItemId: lostItem.id,
+        foundItemId: foundItem.id,
+        confidenceScore: match.similarity_score,
+        matchReasons: match.matched_attributes,
+        status: 'active',
+      })
+      .onConflictDoUpdate({
+        target: [itemMatches.lostItemId, itemMatches.foundItemId],
+        set: {
+          confidenceScore: match.similarity_score,
+          matchReasons: match.matched_attributes,
+          updatedAt: new Date(),
+        },
+      });
 
-      matchesCreated++;
+    matchesCreated++;
 
-      if (result.confidenceScore >= 60) {
-        await db.insert(notifications).values([
-          {
-            userId: lostItem.reporterId,
-            title: `Potential match found (${result.confidenceScore}%)`,
-            titleTa: `சாத்தியமான பொருள் பொருத்தம் (${result.confidenceScore}%)`,
-            message: `A found report "${foundItem.title}" at ${foundItem.location} matches your lost "${lostItem.title}".`,
-            messageTa: `${foundItem.location} இடத்தில் கண்டெடுக்கப்பட்ட "${foundItem.title}" உங்கள் "${lostItem.title}" உடன் பொருந்துகிறது.`,
-            type: 'match',
-            relatedItemId: foundItem.id,
-          },
-          {
-            userId: foundItem.reporterId,
-            title: `Lost report matches your found item (${result.confidenceScore}%)`,
-            titleTa: `தொலைந்த பொருள் அறிக்கை பொருந்துகிறது (${result.confidenceScore}%)`,
-            message: `Your found "${foundItem.title}" matches a lost report "${lostItem.title}".`,
-            messageTa: `நீங்கள் கண்டெடுத்த "${foundItem.title}" தொலைந்த பொருள் அறிக்கை "${lostItem.title}" உடன் பொருந்துகிறது.`,
-            type: 'match',
-            relatedItemId: lostItem.id,
-          },
-        ]);
-      }
+    if (match.similarity_score >= 60) {
+      await db.insert(notifications).values([
+        {
+          userId: lostItem.reporterId,
+          title: `Potential match found (${match.similarity_score}%)`,
+          titleTa: `சாத்தியமான பொருள் பொருத்தம் (${match.similarity_score}%)`,
+          message: `A found report "${foundItem.title}" at ${foundItem.location} matches your lost "${lostItem.title}".`,
+          messageTa: `${foundItem.location} இடத்தில் கண்டெடுக்கப்பட்ட "${foundItem.title}" உங்கள் "${lostItem.title}" உடன் பொருந்துகிறது.`,
+          type: 'match',
+          relatedItemId: foundItem.id,
+        },
+        {
+          userId: foundItem.reporterId,
+          title: `Lost report matches your found item (${match.similarity_score}%)`,
+          titleTa: `தொலைந்த பொருள் அறிக்கை பொருந்துகிறது (${match.similarity_score}%)`,
+          message: `Your found "${foundItem.title}" matches a lost report "${lostItem.title}".`,
+          messageTa: `நீங்கள் கண்டெடுத்த "${foundItem.title}" தொலைந்த பொருள் அறிக்கை "${lostItem.title}" உடன் பொருந்துகிறது.`,
+          type: 'match',
+          relatedItemId: lostItem.id,
+        },
+      ]);
     }
   }
 
@@ -235,6 +302,7 @@ export async function runSmartMatchingForItem(newItem: ItemRow): Promise<number>
       .update(items)
       .set({ status: 'Match Found', updatedAt: new Date() })
       .where(eq(items.id, newItem.id));
+
     await db.insert(recoveryHistory).values({
       itemId: newItem.id,
       actorUserId: newItem.reporterId,
@@ -246,6 +314,8 @@ export async function runSmartMatchingForItem(newItem: ItemRow): Promise<number>
   return matchesCreated;
 }
 
+ 
+     
 export interface DuplicateCandidate {
   existingItemId: number;
   title: string;
