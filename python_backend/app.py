@@ -1,9 +1,11 @@
+
 import os
 import random
 import string
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify
+from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
 
@@ -49,67 +51,123 @@ def generate_handover_code(length=6):
 
 
 # --- FUNCTION: Users Table (Register & Login) ---
+
 def register_user(data):
     full_name = str(data.get("full_name") or data.get("fullName") or "").strip()
     email = str(data.get("email") or "").strip().lower()
-    role = str(data.get("role") or "student").strip().lower()
+    password = str(data.get("password") or "")
 
-    if not full_name or not email:
-        return {"error": "Full name and email are required."}, 400
-    elif "@" not in email or "." not in email:
+    if not full_name or not email or not password:
+        return {"error": "Full name, email and password are required."}, 400
+
+    if "@" not in email or "." not in email:
         return {"error": "Invalid email address."}, 400
-    else:
-        pass
 
-    if role not in ROLES_LIST:
-        role = "student"
+    if len(password) < 8:
+        return {"error": "Password must be at least 8 characters."}, 400
+
+    if len(password) > 128:
+        return {"error": "Password is too long."}, 400
+
+    # Public registration must always create student accounts.
+    role = "student"
+
+    password_hash = generate_password_hash(password)
 
     conn = get_db()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, full_name, email, role, recovery_points FROM users WHERE LOWER(email) = %s",
+                "SELECT id FROM users WHERE LOWER(email) = %s",
                 (email,),
             )
+
             if cur.fetchone():
                 return {"error": "An account with this email already exists."}, 409
 
             cur.execute(
                 """
-                INSERT INTO users (full_name, email, role, recovery_points)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO users
+                    (full_name, email, password_hash, role, recovery_points)
+                VALUES (%s, %s, %s, %s, %s)
                 RETURNING id, full_name, email, role, recovery_points
                 """,
-                (full_name, email, role, 15),
+                (full_name, email, password_hash, role, 15),
             )
+
             user = cur.fetchone()
             conn.commit()
-            return {"token": f"campusfind-token-{user['id']}", "user": user}, 201
+
+            return {
+                "token": f"campusfind-token-{user['id']}",
+                "user": user
+            }, 201
+
+    except Exception:
+        conn.rollback()
+        raise
+
     finally:
         conn.close()
 
 
 def login_user(data):
     email = str(data.get("email") or "").strip().lower()
-    if not email:
-        return {"error": "Email is required."}, 400
-    elif "@" not in email:
-        return {"error": "Please enter a valid email."}, 400
+    password = str(data.get("password") or "")
+
+    if not email or not password:
+        return {"error": "Email and password are required."}, 400
 
     conn = get_db()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, full_name, email, role, recovery_points FROM users WHERE LOWER(email) = %s",
+                """
+                SELECT id, full_name, email, role,
+                       recovery_points, password_hash
+                FROM users
+                WHERE LOWER(email) = %s
+                """,
                 (email,),
             )
+
             user = cur.fetchone()
+
             if not user:
-                return {"error": "Account not found."}, 401
-            else:
-                return {"token": f"campusfind-token-{user['id']}", "user": user}, 200
+                return {"error": "Invalid email or password."}, 401
+
+            stored_hash = user["password_hash"]
+
+            if not stored_hash:
+                return {
+                    "error": "Password setup is required for this account."
+                }, 403
+
+            if not check_password_hash(stored_hash, password):
+                return {"error": "Invalid email or password."}, 401
+
+            # Never send password_hash to the frontend.
+            safe_user = {
+                "id": user["id"],
+                "full_name": user["full_name"],
+                "email": user["email"],
+                "role": user["role"],
+                "recovery_points": user["recovery_points"],
+            }
+
+            return {
+                "token": f"campusfind-token-{user['id']}",
+                "user": safe_user
+            }, 200
+
     finally:
         conn.close()
+
+  
+
+
+
+        
 
 
 # --- FUNCTION: Items Table (Create, List & Match) ---
