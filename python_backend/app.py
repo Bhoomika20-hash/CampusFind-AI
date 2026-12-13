@@ -1,422 +1,457 @@
-
 import os
-import hmac
-import math
-import re
-from datetime import date
-
+import random
+import string
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
-required_tables = ["users", "items", "claims"]
+# --- LISTS (Roles, Statuses, Color Families) ---
+ROLES_LIST = ["student", "staff", "admin"]
+REPORT_TYPES_LIST = ["lost", "found"]
+BLUE_FAMILY_LIST = ["blue", "navy", "royal blue", "sky blue", "dark blue"]
+BLACK_FAMILY_LIST = ["black", "charcoal", "jet black", "dark grey"]
 
 
-# ---------------- DATABASE ----------------
-
-def get_db_connection():
-    database_url = os.environ.get("DATABASE_URL")
-
-    if not database_url:
-        raise ValueError("DATABASE_URL is missing")
-
-    return psycopg2.connect(database_url)
-
-
-# ---------------- API SECURITY ----------------
-
-def verify_api_secret():
-    expected_secret = os.environ.get("PYTHON_API_SECRET")
-    received_secret = request.headers.get("X-API-Secret", "")
-
-    if not expected_secret:
-        return False
-
-    return hmac.compare_digest(expected_secret, received_secret)
-
-
-# ---------------- TEXT MATCHING ----------------
-
-COLOR_SYNONYMS = {
-    "black": ["black", "charcoal", "matte black", "dark", "obsidian", "graphite"],
-    "blue": ["blue", "navy", "indigo", "royal blue", "sky blue", "cobalt", "slate blue"],
-    "silver": ["silver", "grey", "gray", "metallic", "aluminum", "space gray"],
-    "white": ["white", "cream", "ivory", "pearl", "off-white"],
-    "red": ["red", "crimson", "maroon", "burgundy"],
-    "green": ["green", "olive", "emerald", "mint", "teal"],
-    "brown": ["brown", "tan", "leather", "beige", "camel", "khaki"],
-    "gold": ["gold", "yellow", "amber", "brass"],
-    "purple": ["purple", "violet", "lavender"],
-}
-
-
-def normalize_color_family(raw):
-    lower = str(raw or "").strip().lower()
-
-    for family, terms in COLOR_SYNONYMS.items():
-        if any(term in lower for term in terms):
-            return family
-
-    return lower
-
-
-def tokenize(value):
-    value = str(value or "").lower()
-    value = re.sub(r"[^a-z0-9\u0B80-\u0BFF\s]", " ", value)
-
-    ignored_words = {
-        "the", "and", "with", "near",
-        "from", "lost", "found", "item"
-    }
-
-    return [
-        word for word in value.split()
-        if len(word) >= 2 and word not in ignored_words
-    ]
-
-
-def jaccard_overlap(a_tokens, b_tokens):
-    set_a = set(a_tokens)
-    set_b = set(b_tokens)
-
-    if not set_a or not set_b:
-        return 0
-
-    intersection = len(set_a.intersection(set_b))
-    union = len(set_a.union(set_b))
-
-    return intersection / union if union else 0
-
-
-def parse_event_date(value):
-    try:
-        return date.fromisoformat(str(value))
-    except (ValueError, TypeError):
-        return None
-
-
-# ---------------- WEIGHTED MATCHING ----------------
-
-def compute_weighted_match(lost_item, found_item):
-    score = 0
-    reasons = []
-
-    # 1. Category - 25 points
-    lost_category = str(lost_item.get("category") or "").lower()
-    found_category = str(found_item.get("category") or "").lower()
-
-    if lost_category == found_category:
-        score += 25
-        reasons.append(
-            f"Exact category match: {lost_category} (+25%)"
-        )
-
-    # 2. Title similarity - 25 points
-    title_similarity = jaccard_overlap(
-        tokenize(lost_item.get("title")),
-        tokenize(found_item.get("title"))
+# --- FUNCTION: PostgreSQL Connection ---
+def get_db():
+    db_url = os.getenv("DATABASE_URL")
+    if db_url:
+        return psycopg2.connect(db_url, cursor_factory=RealDictCursor)
+    return psycopg2.connect(
+        host=os.getenv("SQL_HOST", "localhost"),
+        port=int(os.getenv("SQL_PORT", "5432")),
+        user=os.getenv("SQL_USER", "postgres"),
+        password=os.getenv("SQL_PASSWORD", ""),
+        dbname=os.getenv("SQL_DB_NAME", "campusfind"),
+        cursor_factory=RealDictCursor,
     )
 
-    if title_similarity > 0:
-        points = math.floor(title_similarity * 25 + 0.5)
 
-        if points > 0:
-            score += points
-            percentage = math.floor(title_similarity * 100 + 0.5)
-            reasons.append(
-                f"Item name similarity ({percentage}% overlap, +{points}%)"
-            )
-
-    # 3. Color family - 15 points
-    lost_color = normalize_color_family(lost_item.get("color"))
-    found_color = normalize_color_family(found_item.get("color"))
-
-    if lost_color and lost_color == found_color:
-        score += 15
-        reasons.append(
-            f"Color match: {lost_item.get('color')} / "
-            f"{found_item.get('color')} (+15%)"
-        )
-
-    # 4. Brand - 10 points
-    lost_brand = str(
-        lost_item.get("fingerprint_brand") or lost_item.get("brand") or ""
-    ).strip().lower()
-
-    found_brand = str(
-        found_item.get("fingerprint_brand") or found_item.get("brand") or ""
-    ).strip().lower()
-
-    if lost_brand and found_brand:
-        if (
-            lost_brand == found_brand
-            or lost_brand in found_brand
-            or found_brand in lost_brand
-        ):
-            score += 10
-            reasons.append(
-                f"Brand match: {lost_brand} / {found_brand} (+10%)"
-            )
-
-    # 5. Location - 10 points
-    lost_location = str(lost_item.get("location") or "").strip().lower()
-    found_location = str(found_item.get("location") or "").strip().lower()
-
-    if lost_location == found_location and lost_location:
-        score += 10
-        reasons.append(
-            f"Exact campus location: {lost_location} (+10%)"
-        )
-    elif jaccard_overlap(
-        tokenize(lost_location),
-        tokenize(found_location)
-    ) >= 0.34:
-        score += 6
-        reasons.append(
-            f"Nearby campus zone: {lost_location} / "
-            f"{found_location} (+6%)"
-        )
-
-    # 6. Date proximity - 10 points
-    lost_date = parse_event_date(lost_item.get("event_date"))
-    found_date = parse_event_date(found_item.get("event_date"))
-
-    if lost_date and found_date:
-        difference = (found_date - lost_date).days
-
-        if -1 <= difference <= 5:
-            score += 10
-            days_apart = max(0, difference)
-            reasons.append(
-                f"Timeline alignment ({days_apart} days apart, +10%)"
-            )
-        elif -2 <= difference <= 14:
-            score += 5
-            reasons.append(
-                f"Reasonable date window ({abs(difference)} days apart, +5%)"
-            )
-
-    # 7. Description and fingerprint features - 15 points
-    lost_features = " ".join([
-        str(lost_item.get("description") or ""),
-        str(lost_item.get("identifying_features") or ""),
-        str(lost_item.get("stickers") or ""),
-        str(lost_item.get("patterns") or ""),
-        str(lost_item.get("unique_marks") or ""),
-    ])
-
-    found_features = " ".join([
-        str(found_item.get("description") or ""),
-        str(found_item.get("identifying_features") or ""),
-        str(found_item.get("stickers") or ""),
-        str(found_item.get("patterns") or ""),
-        str(found_item.get("unique_marks") or ""),
-    ])
-
-    feature_similarity = jaccard_overlap(
-        tokenize(lost_features),
-        tokenize(found_features)
-    )
-
-    if feature_similarity > 0.08:
-        points = min(
-            15,
-            max(3, math.floor(feature_similarity * 30 + 0.5))
-        )
-        score += points
-        reasons.append(
-            f"Description & fingerprint marker overlap (+{points}%)"
-        )
-
-    return {
-        "confidence_score": min(100, score),
-        "match_reasons": reasons
-    }
+# --- FUNCTION: Color Normalization & Handover Code ---
+def normalize_color(color_value):
+    text = (color_value or "").strip().lower()
+    if text in BLUE_FAMILY_LIST:
+        return "blue"
+    elif text in BLACK_FAMILY_LIST:
+        return "black"
+    else:
+        return text
 
 
-# ---------------- ITEM DATA ----------------
-
-ITEM_SELECT = """
-    i.id,
-    i.report_type,
-    i.title,
-    i.category,
-    i.color,
-    i.brand,
-    i.location,
-    i.event_date,
-    i.description,
-    i.identifying_features,
-    i.status,
-    fp.brand AS fingerprint_brand,
-    fp.stickers,
-    fp.patterns,
-    fp.unique_marks
-"""
+def generate_handover_code(length=6):
+    pool = list(string.ascii_uppercase + string.digits)
+    code_chars = []
+    for _ in range(length):
+        code_chars.append(random.choice(pool))
+    return "".join(code_chars)
 
 
-# ---------------- HOME ----------------
+# --- FUNCTION: Users Table (Register & Login) ---
+def register_user(data):
+    full_name = str(data.get("full_name") or data.get("fullName") or "").strip()
+    email = str(data.get("email") or "").strip().lower()
+    role = str(data.get("role") or "student").strip().lower()
 
-@app.route("/")
-def home():
-    return jsonify({
-        "message": "CampusFind Python AI API is running",
-        "status": "success"
-    })
+    if not full_name or not email:
+        return {"error": "Full name and email are required."}, 400
+    elif "@" not in email or "." not in email:
+        return {"error": "Invalid email address."}, 400
+    else:
+        pass
 
+    if role not in ROLES_LIST:
+        role = "student"
 
-# ---------------- DATABASE CHECK ----------------
-
-@app.route("/db-check")
-def check_database():
-    connection = None
-
+    conn = get_db()
     try:
-        connection = get_db_connection()
-        cursor = connection.cursor()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, full_name, email, role, recovery_points FROM users WHERE LOWER(email) = %s",
+                (email,),
+            )
+            if cur.fetchone():
+                return {"error": "An account with this email already exists."}, 409
 
-        cursor.execute("""
-            SELECT table_name
-            FROM information_schema.tables
-            WHERE table_schema = 'public'
-            AND table_name = ANY(%s)
-        """, (required_tables,))
-
-        existing_tables = [row[0] for row in cursor.fetchall()]
-        missing_tables = [
-            table for table in required_tables
-            if table not in existing_tables
-        ]
-
-        cursor.close()
-
-        return jsonify({
-            "status": "success" if not missing_tables else "incomplete",
-            "tables": existing_tables,
-            "missing_tables": missing_tables
-        })
-
-    except Exception as error:
-        print("Database check error:", error)
-        return jsonify({"status": "error"}), 500
-
+            cur.execute(
+                """
+                INSERT INTO users (full_name, email, role, recovery_points)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id, full_name, email, role, recovery_points
+                """,
+                (full_name, email, role, 15),
+            )
+            user = cur.fetchone()
+            conn.commit()
+            return {"token": f"campusfind-token-{user['id']}", "user": user}, 201
     finally:
-        if connection:
-            connection.close()
+        conn.close()
 
 
-# ---------------- AI MATCHING API ----------------
+def login_user(data):
+    email = str(data.get("email") or "").strip().lower()
+    if not email:
+        return {"error": "Email is required."}, 400
+    elif "@" not in email:
+        return {"error": "Please enter a valid email."}, 400
 
-@app.route("/ai/match", methods=["POST"])
-def ai_match():
-
-    if not verify_api_secret():
-        return jsonify({"message": "Unauthorized"}), 401
-
-    data = request.get_json(silent=True) or {}
-    item_id = data.get("item_id")
-
+    conn = get_db()
     try:
-        item_id = int(item_id)
-        if item_id <= 0:
-            raise ValueError()
-    except (TypeError, ValueError):
-        return jsonify({"message": "Valid item_id is required"}), 400
-
-    connection = None
-
-    try:
-        connection = get_db_connection()
-        cursor = connection.cursor(cursor_factory=RealDictCursor)
-
-        # Fetch the newly reported item and its fingerprint.
-        cursor.execute(f"""
-            SELECT {ITEM_SELECT}
-            FROM items i
-            LEFT JOIN item_fingerprints fp ON fp.item_id = i.id
-            WHERE i.id = %s
-        """, (item_id,))
-
-        current_item = cursor.fetchone()
-
-        if not current_item:
-            return jsonify({"message": "Item not found"}), 404
-
-        if current_item["status"] in ("Recovered", "Archived"):
-            return jsonify({
-                "status": "success",
-                "item_id": item_id,
-                "matches": []
-            })
-
-        if current_item["report_type"] not in ("lost", "found"):
-            return jsonify({"message": "Invalid report type"}), 400
-
-        opposite_type = (
-            "found" if current_item["report_type"] == "lost"
-            else "lost"
-        )
-
-        # Fetch opposite reports and their fingerprints.
-        cursor.execute(f"""
-            SELECT {ITEM_SELECT}
-            FROM items i
-            LEFT JOIN item_fingerprints fp ON fp.item_id = i.id
-            WHERE i.report_type = %s
-              AND i.id != %s
-              AND i.status NOT IN ('Recovered', 'Archived', 'Rejected')
-            ORDER BY i.created_at DESC
-            LIMIT 60
-        """, (opposite_type, item_id))
-
-        candidates = cursor.fetchall()
-        matches = []
-
-        for candidate in candidates:
-            if current_item["report_type"] == "lost":
-                lost_item = current_item
-                found_item = candidate
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, full_name, email, role, recovery_points FROM users WHERE LOWER(email) = %s",
+                (email,),
+            )
+            user = cur.fetchone()
+            if not user:
+                return {"error": "Account not found."}, 401
             else:
-                lost_item = candidate
-                found_item = current_item
+                return {"token": f"campusfind-token-{user['id']}", "user": user}, 200
+    finally:
+        conn.close()
 
-            result = compute_weighted_match(lost_item, found_item)
-            score = result["confidence_score"]
 
-            if score >= 45:
-                matches.append({
-                    "item_id": candidate["id"],
-                    "title": candidate["title"],
-                    "similarity_score": score,
-                    "matched_attributes": result["match_reasons"],
+# --- FUNCTION: Items Table (Create, List & Match) ---
+def find_matches_for_item(item_record):
+    if item_record["report_type"] == "lost":
+        opposite_type = "found"
+    else:
+        opposite_type = "lost"
+
+    matched_items = []
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, reporter_id, report_type, title, category, color, location, status
+                FROM items
+                WHERE report_type = %s AND status != 'Recovered'
+                """,
+                (opposite_type,),
+            )
+            candidates = cur.fetchall()
+
+        target_words = str(item_record.get("title") or "").lower().split()
+        target_color = normalize_color(item_record.get("color"))
+        target_loc = str(item_record.get("location") or "").strip().lower()
+
+        for row in candidates:
+            score = 0
+            reasons = []
+
+            if str(row.get("category") or "").strip().lower() == str(item_record.get("category") or "").strip().lower():
+                score += 30
+                reasons.append("Same category")
+
+            cand_words = str(row.get("title") or "").lower().split()
+            common_words = [w for w in target_words if w in cand_words]
+            if len(common_words) > 0:
+                score += 30
+                reasons.append("Matching title words")
+
+            if normalize_color(row.get("color")) == target_color and target_color:
+                score += 20
+                reasons.append("Matching color")
+
+            if str(row.get("location") or "").strip().lower() == target_loc and target_loc:
+                score += 20
+                reasons.append("Same location")
+
+            if score >= 50:
+                matched_items.append({
+                    "id": row["id"],
+                    "title": row["title"],
+                    "category": row["category"],
+                    "color": row["color"],
+                    "location": row["location"],
                     "confidence_score": score,
-                    "match_reasons": result["match_reasons"]
+                    "match_reasons": reasons,
                 })
 
-        matches.sort(
-            key=lambda item: item["similarity_score"],
-            reverse=True
-        )
-
-        cursor.close()
-
-        return jsonify({
-            "status": "success",
-            "item_id": item_id,
-            "matching_method": "weighted_similarity",
-            "matches": matches
-        })
-
-    except Exception as error:
-        print("AI matching error:", error)
-        return jsonify({"message": "Matching failed"}), 500
-
+        return matched_items
     finally:
-        if connection:
-            connection.close()
+        conn.close()
+
+
+def create_item_record(data):
+    reporter_id = data.get("reporter_id") or data.get("user_id") or data.get("userId")
+    report_type = str(data.get("report_type") or data.get("reportType") or "").strip().lower()
+    title = str(data.get("title") or "").strip()
+    category = str(data.get("category") or "").strip()
+    color = str(data.get("color") or "").strip()
+    location = str(data.get("location") or "").strip()
+    event_date = str(data.get("event_date") or data.get("eventDate") or "2026-12-14").strip()
+    description = str(data.get("description") or title).strip()
+
+    if report_type not in REPORT_TYPES_LIST:
+        return {"error": "report_type must be 'lost' or 'found'."}, 400
+    elif not title or not category or not color or not location:
+        return {"error": "title, category, color, and location are required."}, 400
+
+    if report_type == "found":
+        bonus_points = 25
+    else:
+        bonus_points = 10
+
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM users WHERE id = %s", (reporter_id,))
+            if not cur.fetchone():
+                return {"error": "Reporter user not found."}, 404
+
+            cur.execute(
+                """
+                INSERT INTO items (
+                    reporter_id, report_type, title, category, color,
+                    location, event_date, description, status
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'Reported')
+                RETURNING id, reporter_id, report_type, title, category, color, location, event_date, description, status
+                """,
+                (reporter_id, report_type, title, category, color, location, event_date, description),
+            )
+            created = cur.fetchone()
+
+            cur.execute(
+                "UPDATE users SET recovery_points = recovery_points + %s WHERE id = %s",
+                (bonus_points, reporter_id),
+            )
+            conn.commit()
+
+        matches = find_matches_for_item(created)
+        return {"item": created, "matches": matches}, 201
+    finally:
+        conn.close()
+
+
+def list_items_record(item_type=None):
+    items_list = []
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            if item_type in REPORT_TYPES_LIST:
+                cur.execute(
+                    """
+                    SELECT id, reporter_id, report_type, title, category, color, location, event_date, description, status
+                    FROM items
+                    WHERE report_type = %s
+                    ORDER BY id DESC
+                    """,
+                    (item_type,),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT id, reporter_id, report_type, title, category, color, location, event_date, description, status
+                    FROM items
+                    ORDER BY id DESC
+                    """
+                )
+            for row in cur.fetchall():
+                items_list.append(dict(row))
+        return items_list
+    finally:
+        conn.close()
+
+
+# --- FUNCTION: Claims Table (Create, Verify, Handover & List) ---
+def create_claim_record(data):
+    item_id = data.get("item_id") or data.get("itemId")
+    claimant_id = data.get("claimant_id") or data.get("claimantId")
+    proof = str(data.get("ownership_proof") or data.get("proof") or "").strip()
+
+    if not item_id or not claimant_id or len(proof) < 5:
+        return {"error": "item_id, claimant_id, and ownership_proof (min 5 chars) are required."}, 400
+
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, status FROM items WHERE id = %s", (item_id,))
+            item = cur.fetchone()
+            if not item:
+                return {"error": "Item not found."}, 404
+            elif item["status"] == "Recovered":
+                return {"error": "Item is already recovered."}, 400
+
+            cur.execute(
+                """
+                INSERT INTO claims (item_id, claimant_id, ownership_proof, status)
+                VALUES (%s, %s, %s, 'Verification Pending')
+                RETURNING id, item_id, claimant_id, ownership_proof, status, handover_code_preview
+                """,
+                (item_id, claimant_id, proof),
+            )
+            claim = cur.fetchone()
+
+            cur.execute("UPDATE items SET status = 'Claim Pending' WHERE id = %s", (item_id,))
+            conn.commit()
+            return {"claim": claim}, 201
+    finally:
+        conn.close()
+
+
+def verify_claim_record(claim_id, data):
+    role = str(data.get("role") or "staff").strip().lower()
+    decision = str(data.get("decision") or "approve").strip().lower()
+
+    if role not in ["staff", "admin"]:
+        return {"error": "Only staff or admin can verify claims."}, 403
+
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, item_id, status FROM claims WHERE id = %s", (claim_id,))
+            claim = cur.fetchone()
+            if not claim:
+                return {"error": "Claim not found."}, 404
+
+            if decision == "approve":
+                code = generate_handover_code(6)
+                cur.execute(
+                    """
+                    UPDATE claims
+                    SET status = 'Handover Pending', handover_code_preview = %s
+                    WHERE id = %s
+                    RETURNING id, item_id, claimant_id, status, handover_code_preview
+                    """,
+                    (code, claim_id),
+                )
+                updated = cur.fetchone()
+                cur.execute("UPDATE items SET status = 'Handover Pending' WHERE id = %s", (claim["item_id"],))
+            elif decision == "reject":
+                cur.execute(
+                    """
+                    UPDATE claims
+                    SET status = 'Rejected'
+                    WHERE id = %s
+                    RETURNING id, item_id, claimant_id, status, handover_code_preview
+                    """,
+                    (claim_id,),
+                )
+                updated = cur.fetchone()
+                cur.execute("UPDATE items SET status = 'Reported' WHERE id = %s", (claim["item_id"],))
+            else:
+                return {"error": "decision must be 'approve' or 'reject'."}, 400
+
+            conn.commit()
+            return {"claim": updated}, 200
+    finally:
+        conn.close()
+
+
+def confirm_handover_record(claim_id, data):
+    side = str(data.get("side") or "").strip().lower()
+    code = str(data.get("code") or data.get("handover_code") or "").strip().upper()
+
+    if side not in ["owner", "staff"]:
+        return {"error": "side must be 'owner' or 'staff'."}, 400
+
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, item_id, claimant_id, status, handover_code_preview
+                FROM claims WHERE id = %s
+                """,
+                (claim_id,),
+            )
+            claim = cur.fetchone()
+            if not claim:
+                return {"error": "Claim not found."}, 404
+            elif claim["status"] != "Handover Pending":
+                return {"error": "Claim must be in Handover Pending status."}, 400
+            elif code != (claim["handover_code_preview"] or "").upper():
+                return {"error": "Invalid handover code."}, 400
+
+            cur.execute("UPDATE claims SET status = 'Recovered' WHERE id = %s", (claim_id,))
+            cur.execute("UPDATE items SET status = 'Recovered' WHERE id = %s", (claim["item_id"],))
+            cur.execute(
+                "UPDATE users SET recovery_points = recovery_points + 20 WHERE id = %s",
+                (claim["claimant_id"],),
+            )
+            conn.commit()
+            return {"completed": True, "status": "Recovered"}, 200
+    finally:
+        conn.close()
+
+
+def list_claims_record():
+    claims_list = []
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, item_id, claimant_id, ownership_proof, status, handover_code_preview
+                FROM claims
+                ORDER BY id DESC
+                """
+            )
+            for row in cur.fetchall():
+                claims_list.append(dict(row))
+        return claims_list
+    finally:
+        conn.close()
+
+
+# --- API ROUTES ---
+@app.get("/")
+@app.get("/api/health")
+def health_check():
+    return jsonify({"status": "ok", "backend": "python", "database": "postgresql"}), 200
+
+
+@app.post("/api/auth/register")
+def register_route():
+    body, code = register_user(request.get_json(silent=True) or {})
+    return jsonify(body), code
+
+
+@app.post("/api/auth/login")
+def login_route():
+    body, code = login_user(request.get_json(silent=True) or {})
+    return jsonify(body), code
+
+
+@app.get("/api/items")
+def items_list_route():
+    item_type = request.args.get("type") or request.args.get("report_type")
+    return jsonify({"items": list_items_record(item_type)}), 200
+
+
+@app.post("/api/items")
+def items_create_route():
+    body, code = create_item_record(request.get_json(silent=True) or {})
+    return jsonify(body), code
+
+
+@app.get("/api/claims")
+def claims_list_route():
+    return jsonify({"claims": list_claims_record()}), 200
+
+
+@app.post("/api/claims")
+def claims_create_route():
+    body, code = create_claim_record(request.get_json(silent=True) or {})
+    return jsonify(body), code
+
+
+@app.patch("/api/claims/<int:claim_id>/verify")
+@app.post("/api/claims/<int:claim_id>/verify")
+def claims_verify_route(claim_id):
+    body, code = verify_claim_record(claim_id, request.get_json(silent=True) or {})
+    return jsonify(body), code
+
+
+@app.post("/api/claims/<int:claim_id>/handover/confirm")
+def claims_handover_route(claim_id):
+    body, code = confirm_handover_record(claim_id, request.get_json(silent=True) or {})
+    return jsonify(body), code
 
 
 if __name__ == "__main__":
-    app.run(debug=False)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")), debug=True)
