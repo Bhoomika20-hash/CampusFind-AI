@@ -69,7 +69,12 @@ export const ReportItemPage: React.FC<ReportItemPageProps> = ({
     setReportedViaVoice(true);
   };
 
- const runDuplicateCheck = async () => {
+const runDuplicateCheck = async () => {
+  if (!title.trim() || !category.trim()) {
+    setError('Please enter at least the item title and category before checking duplicates.');
+    return;
+  }
+
   setError('Checking duplicates...');
 
   try {
@@ -79,22 +84,32 @@ export const ReportItemPage: React.FC<ReportItemPageProps> = ({
         method: 'POST',
         body: JSON.stringify({
           reportType,
-          title,
-          category,
-          color,
-          brand,
-          location,
+          title: title.trim(),
+          category: category.trim(),
+          color: color.trim(),
+          brand: brand.trim(),
+          location: location.trim(),
           eventDate,
-          description,
+          description: description.trim(),
         }),
       }
     );
 
-    setDuplicates(res.duplicates || []);
+    const foundList = Array.isArray(res?.duplicates) ? res.duplicates : [];
+    setDuplicates(foundList);
     setDuplicateChecked(true);
-    setError(`Check completed! Found ${res.duplicates?.length || 0} matches.`);
+    setError(`Check completed! Found ${foundList.length} matches.`);
   } catch (err) {
-    setError(err instanceof Error ? err.message : 'Duplicate check failed.');
+    const rawMsg = err instanceof Error ? err.message : '';
+    const isNetworkDrop =
+      !rawMsg ||
+      /load failed|failed to fetch|networkerror|network request failed/i.test(rawMsg);
+
+    setError(
+      isNetworkDrop
+        ? 'Network connection failed while checking duplicates ("Load failed"). Please check your connection or try again—you can also submit your report directly.'
+        : rawMsg
+    );
   }
 };
   
