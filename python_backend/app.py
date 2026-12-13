@@ -1,7 +1,6 @@
 
-
-
 import os
+import hmac
 import psycopg2
 from flask import Flask, request, jsonify
 
@@ -10,7 +9,6 @@ app = Flask(__name__)
 required_tables = ["users", "items", "claims"]
 
 
-# Function to connect to PostgreSQL
 def get_db_connection():
     database_url = os.environ.get("DATABASE_URL")
 
@@ -20,73 +18,44 @@ def get_db_connection():
     return psycopg2.connect(database_url)
 
 
-# Function to insert an item
-def add_item(data):
-    connection = get_db_connection()
+def verify_api_secret():
+    expected_secret = os.environ.get("PYTHON_API_SECRET")
+    received_secret = request.headers.get("X-API-Secret", "")
 
-    try:
-        cursor = connection.cursor()
+    if not expected_secret:
+        return False
 
-        # Find registered user
-        cursor.execute(
-            "SELECT id FROM users WHERE uid = %s",
-            (data["uid"],)
-        )
+    return hmac.compare_digest(expected_secret, received_secret)
 
-        user = cursor.fetchone()
 
-        if not user:
-            return None
+def calculate_similarity(item1, item2):
+    fields = [
+        "category",
+        "color",
+        "brand",
+        "location",
+        "title"
+    ]
 
-        reporter_id = user[0]
+    matched = []
 
-        cursor.execute("""
-            INSERT INTO items (
-                reporter_id,
-                report_type,
-                title,
-                category,
-                color,
-                brand,
-                location,
-                event_date,
-                description,
-                identifying_features,
-                language
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            RETURNING id
-        """, (
-            reporter_id,
-            data["report_type"],
-            data["title"],
-            data["category"],
-            data["color"],
-            data.get("brand", ""),
-            data["location"],
-            data["event_date"],
-            data["description"],
-            data.get("identifying_features", ""),
-            data.get("language", "en")
-        ))
+    for field in fields:
+        value1 = str(item1.get(field) or "").strip().lower()
+        value2 = str(item2.get(field) or "").strip().lower()
 
-        item_id = cursor.fetchone()[0]
-        connection.commit()
+        if value1 and value2 and value1 == value2:
+            matched.append(field)
 
-        return item_id
+    score = round((len(matched) / len(fields)) * 100)
 
-    except Exception:
-        connection.rollback()
-        raise
-
-    finally:
-        connection.close()
+    return score, matched
 
 
 @app.route("/")
 def home():
     return jsonify({
-        "message": "CampusFind Python API is running"
+        "message": "CampusFind Python AI API is running",
+        "status": "success"
     })
 
 
@@ -119,7 +88,8 @@ def check_database():
             "missing_tables": missing_tables
         })
 
-    except Exception:
+    except Exception as error:
+        print("Database check error:", error)
         return jsonify({"status": "error"}), 500
 
     finally:
@@ -127,46 +97,109 @@ def check_database():
             connection.close()
 
 
-# Create item API
-@app.route("/items", methods=["POST"])
-def create_item():
+@app.route("/ai/match", methods=["POST"])
+def ai_match():
+
+    if not verify_api_secret():
+        return jsonify({"message": "Unauthorized"}), 401
+
     data = request.get_json(silent=True) or {}
+    item_id = data.get("item_id")
 
-    required_fields = [
-        "uid", "report_type", "title", "category",
-        "color", "location", "event_date", "description"
-    ]
+    if not item_id:
+        return jsonify({"message": "item_id is required"}), 400
 
-    # Conditional statement
-    if any(not data.get(field) for field in required_fields):
-        return jsonify({
-            "message": "Please provide all required details"
-        }), 400
-
-    if data["report_type"] not in ["lost", "found"]:
-        return jsonify({
-            "message": "Report type must be lost or found"
-        }), 400
+    connection = None
 
     try:
-        item_id = add_item(data)
+        connection = get_db_connection()
+        cursor = connection.cursor()
 
-        if item_id is None:
-            return jsonify({
-                "message": "Registered user not found"
-            }), 404
+        cursor.execute("""
+            SELECT id, report_type, title, category, color,
+                   brand, location, description
+            FROM items
+            WHERE id = %s
+        """, (item_id,))
+
+        row = cursor.fetchone()
+
+        if not row:
+            return jsonify({"message": "Item not found"}), 404
+
+        current_item = {
+            "id": row[0],
+            "report_type": row[1],
+            "title": row[2],
+            "category": row[3],
+            "color": row[4],
+            "brand": row[5],
+            "location": row[6],
+            "description": row[7]
+        }
+
+        opposite_type = (
+            "found" if current_item["report_type"] == "lost"
+            else "lost"
+        )
+
+        cursor.execute("""
+            SELECT id, report_type, title, category, color,
+                   brand, location, description
+            FROM items
+            WHERE report_type = %s
+              AND id != %s
+              AND status = 'Reported'
+        """, (opposite_type, item_id))
+
+        candidates = cursor.fetchall()
+        matches = []
+
+        for candidate in candidates:
+            candidate_item = {
+                "id": candidate[0],
+                "report_type": candidate[1],
+                "title": candidate[2],
+                "category": candidate[3],
+                "color": candidate[4],
+                "brand": candidate[5],
+                "location": candidate[6],
+                "description": candidate[7]
+            }
+
+            score, reasons = calculate_similarity(
+                current_item, candidate_item
+            )
+
+            if score >= 40:
+                matches.append({
+                    "item_id": candidate_item["id"],
+                    "title": candidate_item["title"],
+                    "similarity_score": score,
+                    "matched_attributes": reasons
+                })
+
+        matches.sort(
+            key=lambda item: item["similarity_score"],
+            reverse=True
+        )
+
+        cursor.close()
 
         return jsonify({
-            "message": "Item saved successfully",
-            "item_id": item_id
-        }), 201
+            "status": "success",
+            "item_id": item_id,
+            "matches": matches
+        })
 
     except Exception as error:
-        print("Item insertion error:", error)
-        return jsonify({
-            "message": "Unable to save item"
-        }), 500
+        print("AI matching error:", error)
+        return jsonify({"message": "Matching failed"}), 500
+
+    finally:
+        if connection:
+            connection.close()
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=False)
